@@ -140,13 +140,24 @@ export class AcmeDns {
         const lookup = this.options.lookup || resolveCname;
         const missing: string[] = [];
         for (const host of hosts) {
-            const targets = await lookup(host).catch((err: NodeJS.ErrnoException) => {
-                if (err.code !== 'ENODATA' && err.code !== 'ENOTFOUND') {
-                    throw new Error(`acme-dns: cannot check CNAME ${host} -> ${account.fulldomain} (${err.code})`);
+            const seen = new Set<string>();
+            let current = host;
+            while (current !== account.fulldomain && !seen.has(current) && seen.size < 16) {
+                seen.add(current);
+                const targets = await lookup(current).catch((err: NodeJS.ErrnoException) => {
+                    if (err.code !== 'ENODATA' && err.code !== 'ENOTFOUND') {
+                        throw new Error(
+                            `acme-dns: cannot check CNAME ${current} -> ${account.fulldomain} (${err.code})`,
+                        );
+                    }
+                    return [];
+                });
+                if (!targets[0]) {
+                    break;
                 }
-                return [];
-            });
-            if (!targets.some(target => target.toLowerCase().replace(/\.$/, '') === account.fulldomain)) {
+                current = targets[0].toLowerCase().replace(/\.$/, '');
+            }
+            if (current !== account.fulldomain) {
                 missing.push(host);
             }
         }

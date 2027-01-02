@@ -301,6 +301,11 @@ class AcmeAdapter extends utils.Adapter {
                     },
                     save: async (id, value, target) => {
                         // Do not rewrite system.adapter.* and trigger an instance restart.
+                        await this.setObjectNotExistsAsync('acmeDns', {
+                            type: 'folder',
+                            common: { name: 'acme-dns registrations' },
+                            native: {},
+                        });
                         await this.setObjectAsync(`acmeDns.${id}`, {
                             type: 'state',
                             common: {

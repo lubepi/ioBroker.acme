@@ -94,6 +94,26 @@ describe('acme-dns', () => {
         assert.equal(calls.length, 2);
     });
 
+    it('follows indirect delegation, normalizing each hop', async () => {
+        const { provider } = fixture({
+            lookup: async host => (host === 'hop.example.net' ? [registration.fulldomain] : ['Hop.Example.Net.']),
+        });
+        await provider.prepare('web', domains);
+        await provider.set(payload);
+    });
+
+    it('stops at a CNAME loop and rejects a chain without a matching target', async () => {
+        let calls = 0;
+        const { provider } = fixture({
+            lookup: async host => {
+                calls++;
+                return [host === 'hop.example.net' ? '_acme-challenge.example.org.' : 'hop.example.net'];
+            },
+        });
+        await assert.rejects(provider.prepare('web', domains), /set CNAME/);
+        assert.equal(calls, 2);
+    });
+
     it('checks both CNAMEs and refuses a prefixed or wrong target', async () => {
         const { provider } = fixture({
             lookup: async host => [
