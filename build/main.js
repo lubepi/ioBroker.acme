@@ -45,6 +45,7 @@ const utils = __importStar(require("@iobroker/adapter-core"));
 const webserver_1 = require("@iobroker/webserver");
 const acme = __importStar(require("acme-client"));
 const x509_js_1 = __importDefault(require("x509.js"));
+const certificate_domains_1 = require("./lib/certificate-domains");
 const package_json_1 = __importDefault(require("../package.json"));
 const http_01_challenge_server_1 = require("./lib/http-01-challenge-server");
 const http_01_challenge_publisher_1 = require("./lib/http-01-challenge-publisher");
@@ -75,17 +76,14 @@ class AcmeAdapter extends utils.Adapter {
     challenges;
     acmeDns;
     toShutdown;
-    donePortCheck;
     certManager;
     acme = null;
     /** Greenlock plugins wrapped for acme-client, keyed by challenge type. */
     shims = {};
-    stoppedAdapters;
-    /**
-     * Only true when http-01 tokens are delivered by our own listener, which is
-     * the one case in which whatever else holds that port has to give way.
-     */
-    http01NeedsPort = false;
+    stoppedAdapters = new Set();
+    portPreparation;
+    restoration;
+    closing = false;
     /** Kept apart from the challenge handler so the state is cleared either way. */
     http01Publisher = null;
     /** Why a configured challenge could not be set up, for the run report. */
@@ -111,7 +109,6 @@ class AcmeAdapter extends utils.Adapter {
         };
         this.challenges = {};
         this.toShutdown = [];
-        this.donePortCheck = false;
         this.on('ready', this.onReady.bind(this));
         this.on('unload', this.onUnload.bind(this));
     }
@@ -119,18 +116,25 @@ class AcmeAdapter extends utils.Adapter {
      * Is called when adapter shuts down - callback has to be called under any circumstances!
      */
     onUnload(callback) {
-        try {
-            this.log.debug('Cleaning up resources...');
-            for (const challenge of this.toShutdown) {
+        this.closeChallenges().then(callback, err => {
+            this.log.error(`HTTP-01 cleanup failed: ${AcmeAdapter.getErrorMessage(err)}`);
+            callback();
+        });
+    }
+    async closeChallenges() {
+        this.closing = true;
+        for (const challenge of this.toShutdown.splice(0)) {
+            try {
                 challenge.shutdown();
             }
+            catch (err) {
+                this.log.error(`Failed to stop challenge server: ${AcmeAdapter.getErrorMessage(err)}`);
+            }
         }
-        catch {
-            // ignore
-        }
-        finally {
-            callback();
-        }
+        // Unload can interrupt a pending disable write. Restore only once the
+        // write has settled, even if a later adapter could not be stopped.
+        await this.portPreparation?.catch(() => undefined);
+        await this.restoreAdaptersOnSamePort();
     }
     /**
      * Is called when databases are connected and adapter received configuration.
@@ -222,9 +226,7 @@ class AcmeAdapter extends utils.Adapter {
             this.log.error(`Failed in existing collection check/purge: ${AcmeAdapter.getErrorMessage(err)}`);
         }
         this.log.debug('Shutdown...');
-        for (const challenge of this.toShutdown) {
-            challenge.shutdown();
-        }
+        await this.closeChallenges();
         try {
             // shutdown() is synchronous, but the state write is not, and we are
             // about to terminate - so wait for it here.
@@ -232,12 +234,6 @@ class AcmeAdapter extends utils.Adapter {
         }
         catch (err) {
             this.log.error(`Failed to withdraw published challenges: ${AcmeAdapter.getErrorMessage(err)}`);
-        }
-        try {
-            await this.restoreAdaptersOnSamePort();
-        }
-        catch (err) {
-            this.log.error(`Failed to restore adapters on same port: ${AcmeAdapter.getErrorMessage(err)}`);
         }
         await this.saveRunReport(report);
         this.terminate('Processing complete');
@@ -430,13 +426,14 @@ class AcmeAdapter extends utils.Adapter {
             await this.reportChallengePort();
         }
         const startOwnServer = () => {
-            this.http01NeedsPort = true;
             // Creating it does not make it listen - that happens on the first
-            // set() - so nothing is bound before we know a cert is due.
+            // HTTP-01 challenge - so nothing is bound before we know a cert is due.
             return (0, http_01_challenge_server_1.create)({
                 port: this.config.port,
                 address: this.config.bind,
                 log: this.log,
+                beforeListen: () => (this.portPreparation ??= this.stopAdaptersOnSamePort()),
+                onStartError: () => this.restoreAdaptersOnSamePort(),
             });
         };
         if (mode === 'standalone') {
@@ -565,9 +562,9 @@ class AcmeAdapter extends utils.Adapter {
         }
         // Try and load a saved account
         const accountObject = await this.getObjectAsync(accountObjectId);
-        const saved = accountObject?.native;
-        if (saved) {
-            if (saved.full !== undefined || typeof saved.key !== 'string') {
+        const saved = (0, acme_account_1.readAccount)(accountObject?.native, value => this.decrypt(value));
+        if (accountObject) {
+            if (!saved) {
                 // Pre-migration account: ACME.js kept a JWK plus its own account
                 // object, neither of which acme-client can use. Registering a
                 // fresh account is cheap and happens once per installation.
@@ -581,15 +578,12 @@ class AcmeAdapter extends utils.Adapter {
                 this.log.info(`Saved ACME account was not registered at ${new URL(directoryUrl).host} - registering a new one.`);
             }
             else {
-                this.account = {
-                    url: saved.url ?? null,
-                    key: saved.key,
-                    email: saved.email ?? null,
-                };
+                this.account = saved;
                 this.log.debug(`Loaded existing ACME account: ${this.account.url}`);
             }
         }
-        if (!this.account.key) {
+        const savedKey = this.account.key;
+        if (!savedKey) {
             this.log.info('Registering new ACME account...');
             const accountKey = await acme.crypto.createPrivateKey();
             this.account.key = accountKey.toString();
@@ -604,23 +598,35 @@ class AcmeAdapter extends utils.Adapter {
             });
             this.account.url = this.acme.getAccountUrl();
             this.log.debug(`Created account: ${this.account.url}`);
-            await this.extendObjectAsync(accountObjectId, {
-                native: this.account,
-            });
         }
         else {
             this.acme = new acme.Client({
                 directoryUrl,
-                accountKey: this.account.key,
+                accountKey: savedKey,
                 accountUrl: this.account.url ?? undefined,
             });
         }
+        // A merge would leave both the old "full" object and the plaintext
+        // key in the database. Replace only after a successful registration or load.
+        if (!savedKey || accountObject?.native.key || accountObject?.native.full !== undefined) {
+            const native = (0, acme_account_1.encryptedAccount)(this.account, value => this.encrypt(value));
+            if (accountObject?.type === 'meta') {
+                await this.setObjectAsync(accountObjectId, { ...accountObject, native });
+            }
+            else if (!accountObject) {
+                await this.setObjectAsync(accountObjectId, {
+                    type: 'meta',
+                    common: { name: 'account', type: 'meta.user' },
+                    native,
+                });
+            }
+            else {
+                throw new Error('Unexpected ACME account object type');
+            }
+        }
     }
     async stopAdaptersOnSamePort() {
-        // TODO: Maybe this should be in some sort of utility so other adapters can 'grab' a port in use?
-        // Stop conflicting adapters using our challenge server port only if we are going to need it and haven't already checked.
-        // With published challenges nobody has to give the port up, so http01NeedsPort stays false and this is skipped entirely.
-        if (this.http01NeedsPort && !this.donePortCheck) {
+        if (!this.closing) {
             // TODO: is there a better way than hardcoding this 'system.adapter.' part?
             const us = `system.adapter.${this.namespace}`;
             const host = this.host;
@@ -674,57 +680,43 @@ class AcmeAdapter extends utils.Adapter {
                 this.log.info(`Stopping adapter(s) on our host/bind/port ${host}/${bind}/${port}...`);
                 this.log.info('This outage is avoidable: on a web/admin version whose @iobroker/webserver serves published ' +
                     'ACME challenges, nothing has to be stopped.');
-                this.stoppedAdapters = adapters.map(adapter => adapter._id);
-                for (let i = 0; i < this.stoppedAdapters.length; i++) {
-                    const config = await this.getForeignObjectAsync(this.stoppedAdapters[i]);
-                    if (config) {
+                for (const adapter of adapters) {
+                    const config = await this.getForeignObjectAsync(adapter._id);
+                    if (this.closing) {
+                        break;
+                    }
+                    if (config?.common.enabled) {
                         this.log.info(`Stopping ${config._id}`);
                         config.common.enabled = false;
                         await this.setForeignObjectAsync(config._id, config);
+                        this.stoppedAdapters.add(config._id);
                     }
                 }
             }
-            this.donePortCheck = true;
         }
     }
     async restoreAdaptersOnSamePort() {
-        if (!this.stoppedAdapters) {
-            this.log.debug('No previously shutdown adapters to restart');
-        }
-        else {
-            this.log.info('Starting adapter(s) previously shutdown...');
-            for (let i = 0; i < this.stoppedAdapters.length; i++) {
-                const config = await this.getForeignObjectAsync(this.stoppedAdapters[i]);
-                if (config) {
-                    this.log.info(`Starting ${config._id}`);
-                    config.common.enabled = true;
-                    await this.setForeignObjectAsync(config._id, config);
-                }
-            }
-            this.stoppedAdapters = null;
-            this.donePortCheck = false;
-        }
+        this.restoration ??= this.restoreStoppedAdapters().finally(() => {
+            this.restoration = undefined;
+        });
+        await this.restoration;
     }
-    /**
-     * Compare two arrays for matching content regardless of order.
-     * Correctly handles duplicates by sorting both arrays before comparison.
-     */
-    arraysMatch(arr1, arr2) {
-        if (!Array.isArray(arr1) || !Array.isArray(arr2)) {
-            // How can they be matching arrays if not even arrays?
-            return false;
+    async restoreStoppedAdapters() {
+        for (const id of this.stoppedAdapters) {
+            try {
+                const config = await this.getForeignObjectAsync(id);
+                if (config && !config.common.enabled) {
+                    this.log.info(`Starting ${id}`);
+                    config.common.enabled = true;
+                    await this.setForeignObjectAsync(id, config);
+                }
+                this.stoppedAdapters.delete(id);
+            }
+            catch (err) {
+                // Leave this ID for the unload retry, but restore the others.
+                this.log.error(`Failed to restore ${id}: ${AcmeAdapter.getErrorMessage(err)}`);
+            }
         }
-        if (arr1 === arr2) {
-            // Some dummy passed in the same objects so of course they are the same!
-            return true;
-        }
-        if (arr1.length !== arr2.length) {
-            // Cannot be the same if the length doesn't match.
-            return false;
-        }
-        const sorted1 = [...arr1].sort();
-        const sorted2 = [...arr2].sort();
-        return sorted1.every((val, idx) => val === sorted2[idx]);
     }
     /**
      * Order a certificate for a configured collection if there is none yet, it
@@ -744,17 +736,7 @@ class AcmeAdapter extends utils.Adapter {
             this.log.error(`Collection ${collection.id}: ${error}`);
             return { result: 'failed', error };
         }
-        // Create domains now as will be used to test any existing collection.
-        const domains = collection.commonName
-            .split(',')
-            .map(d => d.trim())
-            .filter(n => n);
-        if (collection.altNames) {
-            domains.push(...collection.altNames
-                .replace(/\s/g, '')
-                .split(',')
-                .filter(n => n));
-        }
+        const domains = (0, certificate_domains_1.certificateDomains)(collection.commonName, collection.altNames || '');
         this.log.debug(`domains: ${JSON.stringify(domains)}`);
         // Get an existing collection & see if it needs renewing
         let create = false;
@@ -764,7 +746,8 @@ class AcmeAdapter extends utils.Adapter {
             create = true;
         }
         else {
-            this.log.debug(`Existing: ${collection.id}: ${JSON.stringify(existingCollection)}`);
+            // Never serialize the stored collection: it contains the private key.
+            this.log.debug(`Found certificate collection ${collection.id}`);
             try {
                 // Decode certificate to check not due for renewal and parts match what is configured.
                 const crt = x509_js_1.default.parseCert(existingCollection.cert.toString());
@@ -773,11 +756,11 @@ class AcmeAdapter extends utils.Adapter {
                     this.log.info(`Collection ${collection.id} expiring soon - will renew`);
                     create = true;
                 }
-                else if (collection.commonName !== crt.subject.commonName) {
+                else if (crt.subject.commonName && domains[0] !== (0, certificate_domains_1.normalizeDomain)(crt.subject.commonName)) {
                     this.log.info(`Collection ${collection.id} common name does not match - will renew`);
                     create = true;
                 }
-                else if (!this.arraysMatch(domains, crt.altNames)) {
+                else if (!(0, certificate_domains_1.sameAltNames)(domains, crt.altNames)) {
                     this.log.info(`Collection ${collection.id} alt names do not match - will renew`);
                     create = true;
                 }
@@ -798,13 +781,14 @@ class AcmeAdapter extends utils.Adapter {
             await this.acmeDns.prepare(collection.id, domains);
         }
         if (create) {
-            const problem = (0, collections_1.orderProblem)(domains, Object.keys(this.challenges));
+            const duckDns = this.challenges['dns-01'] && this.config.dns01Module === 'acme-dns-01-duckdns'
+                ? { alias: (0, greenlock_challenge_shim_1.normalizeDnsAlias)(this.config.dns01Alias) }
+                : undefined;
+            const problem = (0, collections_1.orderProblem)(domains, Object.keys(this.challenges), duckDns);
             if (problem) {
                 this.log.error(`Collection ${collection.id}: ${problem}`);
                 return { result: 'failed', error: problem };
             }
-            // stopAdaptersOnSamePort can be called many times as has its own checks to prevent unnecessary action.
-            await this.stopAdaptersOnSamePort();
             if (!this.acme) {
                 this.log.error('ACME client not initialized');
                 return { result: 'failed', error: 'ACME client not initialized' };
@@ -880,7 +864,7 @@ class AcmeAdapter extends utils.Adapter {
                 this.log.error(`Certificate returned for ${collection.id} looks invalid - not saving`);
                 return { result: 'failed', error: 'The certificate returned by the CA looks invalid' };
             }
-            this.log.debug(`${collection.id} is ${JSON.stringify(collectionToSet)}`);
+            this.log.debug(`Saving ${collection.id} with ${chainParts.length} certificate(s)`);
             // Save it
             await this.certManager?.setCollection(collection.id, collectionToSet);
             this.log.info(`Collection ${collection.id} order success`);
