@@ -43,14 +43,16 @@ async function waitForDns(source, target, expected, options) {
     const destination = normalize(target);
     const servers = new Map();
     const fallback = new Set();
-    async function query(host, lookup) {
+    async function authoritative(host, lookup) {
         // An alias cannot be a zone apex. Start at its parent so a recursive
         // NS lookup cannot follow the CNAME to a different zone.
         const zone = host === destination ? host : host.slice(host.indexOf('.') + 1);
         let resolvers = servers.get(zone);
         if (!resolvers) {
             resolvers = await discover(zone);
-            servers.set(zone, resolvers);
+            if (resolvers.length) {
+                servers.set(zone, resolvers);
+            }
         }
         const answers = await Promise.all(resolvers.map(async (server) => {
             try {
@@ -60,10 +62,9 @@ async function waitForDns(source, target, expected, options) {
                 return negative(err) ? [] : null;
             }
         }));
-        const reachable = answers.filter(answer => answer !== null);
-        if (reachable.length) {
-            return reachable;
-        }
+        return answers.filter(answer => answer !== null);
+    }
+    async function recursive(host, lookup) {
         if (!fallback.has(host)) {
             log(`No authoritative server reachable for ${host}; falling back to the system resolver`);
             fallback.add(host);
@@ -93,7 +94,9 @@ async function waitForDns(source, target, expected, options) {
         }
         seen.add(host);
         for (let attempt = 1;; attempt++) {
-            const answers = await query(host, server => server.resolveCname(host));
+            const lookup = (server) => server.resolveCname(host);
+            const direct = await authoritative(host, lookup);
+            const answers = direct.length ? direct : await recursive(host, lookup);
             const next = answers[0]?.[0];
             if (next && answers.every(names => names.some(name => normalize(name) === normalize(next)))) {
                 host = normalize(next);
@@ -107,8 +110,27 @@ async function waitForDns(source, target, expected, options) {
         }
     }
     const deadline = now() + 20 * 60_000;
+    const fallbackAt = now() + Math.max(0, options.propagationDelay);
+    const lookupTxt = async (server) => (await server.resolveTxt(destination)).map(parts => parts.join(''));
     for (;;) {
-        const answers = await query(destination, async (server) => (await server.resolveTxt(destination)).map(parts => parts.join('')));
+        let answers = await authoritative(destination, lookupTxt);
+        if (!answers.length) {
+            // A recursive query immediately after set() can cache NXDOMAIN or
+            // just one of the two TXT values for an apex and its wildcard.
+            const remaining = fallbackAt - now();
+            if (remaining > 0) {
+                log(`No authoritative TXT answer for ${target}; waiting ${remaining} ms before fallback`);
+                await delay(remaining);
+                answers = await authoritative(destination, lookupTxt);
+            }
+            if (!answers.length) {
+                const [values] = await recursive(destination, lookupTxt);
+                if (!values.includes(expected)) {
+                    options.warn(`System resolver does not see the expected TXT value at ${target}. Its cache may be stale; proceeding with CA validation.`);
+                }
+                return;
+            }
+        }
         const visible = answers.filter(values => values.includes(expected)).length;
         if (visible === answers.length) {
             log(`TXT confirmed for ${target} on ${visible} reachable resolver(s)`);

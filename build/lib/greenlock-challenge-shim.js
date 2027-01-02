@@ -261,7 +261,7 @@ function createChallengeShim(plugin, options = {}) {
                 throw err;
             }
             if (ch.dnsHost && verifyDns) {
-                await verifyDns(`${DNS_PREFIX}.${authz.identifier.value}`, ch.dnsHost, keyAuthorization);
+                await verifyDns(`${DNS_PREFIX}.${authz.identifier.value}`, ch.dnsHost, keyAuthorization, this.propagationDelay);
                 return;
             }
             // acme-client verifies the challenge immediately after this callback

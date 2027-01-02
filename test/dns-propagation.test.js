@@ -15,9 +15,13 @@ const txt = { resolveTxt: async () => [['unrelated'], ['VA', 'LUE']] };
 function options(byName, system = {}) {
     let ms = 0;
     const logs = [];
+    const warnings = [];
     return {
         system,
         logs,
+        warnings,
+        propagationDelay: 120000,
+        warn: message => warnings.push(message),
         log: message => logs.push(message),
         discover: async host => byName[host] || [],
         now: () => ms,
@@ -73,6 +77,34 @@ describe('authoritative DNS-01 propagation', () => {
         expect(opts.logs.filter(line => line.includes('falling back'))).to.have.length(2);
     });
 
+    it('delays the first recursive TXT query and leaves stale answers to the CA', async () => {
+        for (const resolveTxt of [failure('ENOTFOUND'), async () => [['other-value']]]) {
+            const opts = options(
+                {},
+                {
+                    resolveTxt: async () => {
+                        assert.equal(opts.now(), 120000);
+                        return resolveTxt();
+                    },
+                },
+            );
+            await waitForDns(target, target, 'VALUE', opts);
+            assert.equal(opts.warnings.length, 1);
+            assert.match(opts.warnings[0], /CA validation/);
+            assert(!opts.warnings[0].includes('VALUE'));
+        }
+    });
+
+    it('retries discovery after an empty result and does not fall back if it recovers', async () => {
+        const opts = options({});
+        let calls = 0;
+        opts.discover = async () => (++calls === 1 ? [] : [txt]);
+        await waitForDns(target, target, 'VALUE', opts);
+        assert.equal(calls, 2);
+        assert.deepEqual(opts.warnings, []);
+        assert.equal(opts.now(), 120000);
+    });
+
     it('detects loops and inconsistent delegation rather than accepting a TXT at an unrelated alias', async () => {
         const loop = { resolveCname: async () => [source] };
         await assert.rejects(waitForDns(source, target, 'VALUE', options({ 'example.org': [loop] })), /loop/);
@@ -99,7 +131,7 @@ describe('authoritative DNS-01 propagation', () => {
             },
         );
         await shim.challengeCreateFn({ identifier: { value: 'example.org' } }, { type: 'dns-01', token: 'a' }, 'VALUE');
-        expect(events).to.deep.equal(['set', [source, target, 'VALUE']]);
+        expect(events).to.deep.equal(['set', [source, target, 'VALUE', 120000]]);
         expect(shim.skipChallengeTest).to.equal(true);
     });
 

@@ -128,7 +128,7 @@ If the DNS provider of your domain is not supported, the challenge can be answer
 2. Select the provider of the alias domain as DNS-01 challenge module and enter its credentials.
 3. Enter `alias.example.net` as **DNS-01 alias domain**.
 
-The adapter then creates all DNS-01 records below the alias domain, for all collections of the instance. The adapter checks the CNAME chain and waits for the expected TXT value on all reachable authoritative servers before asking the CA to validate. It checks every five seconds for up to 20 minutes for TXT propagation. If direct DNS queries are blocked, it uses the system resolver instead. A missing or inconsistent delegation fails the check after three attempts.
+The adapter then creates all DNS-01 records below the alias domain, for all collections of the instance. The adapter checks the CNAME chain and waits for the expected TXT value on all reachable authoritative servers before asking the CA to validate. It checks every five seconds for up to 20 minutes for TXT propagation. If direct TXT queries are blocked, it waits for the provider’s propagation delay before checking the system resolver. A missing or stale recursive TXT answer then triggers a warning, leaving validation to the CA. A missing or inconsistent delegation fails the check after three attempts.
 
 Providers with their own propagation checks and Namecheap with its configurable wait keep their existing behavior (including a warning for an incorrect CNAME).
 

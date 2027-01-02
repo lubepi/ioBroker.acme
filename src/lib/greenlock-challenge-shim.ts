@@ -200,7 +200,7 @@ export function createChallengeShim(
         warn?: (message: string) => void;
         delay?: (ms: number) => Promise<unknown>;
         dnsAlias?: string;
-        verifyDns?: (source: string, target: string, value: string) => Promise<void>;
+        verifyDns?: (source: string, target: string, value: string, propagationDelay: number) => Promise<void>;
         resolveCname?: (host: string) => Promise<string[]>;
     } = {},
 ): ChallengeShim {
@@ -364,7 +364,12 @@ export function createChallengeShim(
             }
 
             if (ch.dnsHost && verifyDns) {
-                await verifyDns(`${DNS_PREFIX}.${authz.identifier.value}`, ch.dnsHost, keyAuthorization);
+                await verifyDns(
+                    `${DNS_PREFIX}.${authz.identifier.value}`,
+                    ch.dnsHost,
+                    keyAuthorization,
+                    this.propagationDelay,
+                );
                 return;
             }
 

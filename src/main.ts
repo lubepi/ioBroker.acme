@@ -553,8 +553,10 @@ class AcmeAdapter extends utils.Adapter {
                 // Namecheap exposes a user-configured wait. Leave that setting intact.
                 verifyDns:
                     type === 'dns-01' && this.config.dns01Module !== 'acme-dns-01-namecheap'
-                        ? (source, target, value) =>
+                        ? (source, target, value, propagationDelay) =>
                               waitForDns(source, target, value, {
+                                  propagationDelay,
+                                  warn: message => this.log.warn(`dns-01: ${message}`),
                                   delay: ms => this.delay(ms),
                                   log: message => this.log.debug(`dns-01: ${message}`),
                               })
