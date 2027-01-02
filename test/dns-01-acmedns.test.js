@@ -64,7 +64,8 @@ describe('acme-dns', () => {
     it('submits both TXT values through the shim without an empty update on removal', async () => {
         const { provider, calls } = fixture({ baseUrl: 'https://auth.example.net/api/' });
         await provider.prepare('web', domains);
-        const shim = createChallengeShim(provider);
+        const waits = [];
+        const shim = createChallengeShim(provider, { delay: async ms => waits.push(ms) });
         const entries = domains.map((domain, i) => [
             { identifier: { type: 'dns', value: 'example.org' }, wildcard: domain.startsWith('*.') },
             { type: 'dns-01', token: String(i) },
@@ -81,7 +82,19 @@ describe('acme-dns', () => {
             assert.equal(request.redirect, 'error');
             assert.deepEqual(request.body, { subdomain: 'abc123', txt: entries[i][2] });
         }
-        assert.equal(shim.skipChallengeTest, false);
+        assert.equal(shim.skipChallengeTest, true);
+        assert.deepEqual(waits, [5000, 5000]);
+    });
+
+    it('does not trust an update that did not acknowledge the exact TXT value', async () => {
+        for (const body of ['not JSON', '{}', '{"txt":"wrong"}']) {
+            const { provider } = fixture({
+                credentials: JSON.stringify({ web: registration }),
+                fetch: async () => new Response(body),
+            });
+            await provider.prepare('web', domains);
+            await assert.rejects(provider.set(payload), /did not confirm/);
+        }
     });
 
     it('keeps registrations separate and does not reuse credentials after failed preparation', async () => {

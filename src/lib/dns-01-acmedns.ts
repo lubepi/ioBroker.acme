@@ -65,6 +65,12 @@ function accountFrom(value: unknown, baseUrl: string): Account {
 
 /** acme-dns serves the registered name directly, not _acme-challenge.<alias>. */
 export class AcmeDns {
+    // The API updates its own authoritative server and echoes the published value.
+    // A recursive lookup of the new name can still return a cached NXDOMAIN for
+    // an hour. Check the delegation and the API response, then let the CA validate.
+    readonly skipChallengeTest = true;
+    readonly propagationDelay = 5_000;
+
     private account?: Account;
     private readonly options: Options;
 
@@ -174,7 +180,7 @@ export class AcmeDns {
         if (!account || !challenge.dnsAuthorization) {
             throw new Error('acme-dns: missing account or DNS challenge value');
         }
-        await this.post(
+        const response = await this.post(
             account.baseUrl,
             'update',
             {
@@ -183,6 +189,10 @@ export class AcmeDns {
             },
             { 'X-Api-User': account.username, 'X-Api-Key': account.password },
         );
+        const result = (await response.json().catch(() => null)) as { txt?: unknown } | null;
+        if (result?.txt !== challenge.dnsAuthorization) {
+            throw new Error('acme-dns: update did not confirm the requested TXT value');
+        }
     }
 
     remove(): void {

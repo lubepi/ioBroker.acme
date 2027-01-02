@@ -594,8 +594,8 @@ class AcmeAdapter extends utils.Adapter {
         // Wrap every challenge handler so acme-client can drive it.
         for (const [type, handler] of Object.entries(this.challenges)) {
             if (handler === this.acmeDns) {
-                // acme-client follows the CNAME to the exact registered name.
-                this.shims[type] = createChallengeShim(handler);
+                // acme-dns has its own registered target and propagation delay.
+                this.shims[type] = createChallengeShim(handler, { delay: ms => this.delay(ms) });
                 continue;
             }
             this.shims[type] = createChallengeShim(handler, {

@@ -46,6 +46,11 @@ function accountFrom(value, baseUrl) {
 }
 /** acme-dns serves the registered name directly, not _acme-challenge.<alias>. */
 class AcmeDns {
+    // The API updates its own authoritative server and echoes the published value.
+    // A recursive lookup of the new name can still return a cached NXDOMAIN for
+    // an hour. Check the delegation and the API response, then let the CA validate.
+    skipChallengeTest = true;
+    propagationDelay = 5_000;
     account;
     options;
     constructor(options) {
@@ -137,10 +142,14 @@ class AcmeDns {
         if (!account || !challenge.dnsAuthorization) {
             throw new Error('acme-dns: missing account or DNS challenge value');
         }
-        await this.post(account.baseUrl, 'update', {
+        const response = await this.post(account.baseUrl, 'update', {
             subdomain: account.subdomain,
             txt: challenge.dnsAuthorization,
         }, { 'X-Api-User': account.username, 'X-Api-Key': account.password });
+        const result = (await response.json().catch(() => null));
+        if (result?.txt !== challenge.dnsAuthorization) {
+            throw new Error('acme-dns: update did not confirm the requested TXT value');
+        }
     }
     remove() {
         // There is no delete endpoint. /update requires a 43-character value;

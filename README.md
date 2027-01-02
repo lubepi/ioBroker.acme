@@ -127,7 +127,7 @@ For Hostinger, create an API token in hPanel under API and enter it in the DNS-0
 1. Select **acme-dns** as DNS-01 module. Leave the URL empty for `https://auth.acme-dns.io` or enter the API base URL of your own server. Leave credentials empty for automatic registration.
 2. Run the adapter. When a certificate is needed, the adapter registers a separate account for that collection. The first run reports the missing CNAME in the log and **Status** tab before placing an order. The registered target is also available in `acme.<instance>.acmeDns.<collectionId>`.
 3. Point `_acme-challenge.example.org` to the **exact** returned `fulldomain`, e.g. `abc123.auth.example.net`. An intermediate CNAME is supported as long as the chain reaches that exact target. Do not prepend another `_acme-challenge.` or use the generic alias field. A wildcard shares the CNAME of its base name. For a second distinct host, add a CNAME pointing to the same target.
-4. Once the CNAME resolves, run the adapter again. acme-dns rotates two TXT values; use at most two names per collection, e.g. `example.org` and `*.example.org`.
+4. Once the CNAME resolves, run the adapter again. The adapter checks the CNAME chain and the exact TXT value confirmed by the update API, then waits five seconds and leaves DNS validation to the CA to avoid stale local negative caches. acme-dns rotates two TXT values; use at most two names per collection, e.g. `example.org` and `*.example.org`.
 
 For manual setup paste a JSON object keyed by collection ID into **acme-dns credentials by collection ID (JSON)**. Each value is the server's `/register` response, optionally with its own API base URL:
 
