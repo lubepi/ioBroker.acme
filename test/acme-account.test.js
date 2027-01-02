@@ -92,8 +92,10 @@ describe('encrypted account storage', () => {
                 throw new Error('sensitive');
             },
         ]) {
-            expect(() => readAccount(stored, decrypt)).to.throw(
-                'Cannot decrypt the saved ACME account key. Check your ioBroker system secret.',
+            expect(() => readAccount(stored, decrypt, 'acme.7.account')).to.throw(
+                'Cannot decrypt the saved ACME account key. Check your ioBroker system secret. ' +
+                    'If it cannot be restored, delete the object acme.7.account and restart the adapter to register a new account. ' +
+                    'Existing certificates will not be deleted.',
             );
         }
     });

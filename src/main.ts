@@ -537,7 +537,11 @@ class AcmeAdapter extends utils.Adapter {
 
         // Try and load a saved account
         const accountObject = await this.getObjectAsync(accountObjectId);
-        const saved = readAccount(accountObject?.native, value => this.decrypt(value));
+        const saved = readAccount(
+            accountObject?.native,
+            value => this.decrypt(value),
+            `${this.namespace}.${accountObjectId}`,
+        );
         if (accountObject) {
             if (!saved) {
                 // Pre-migration account: ACME.js kept a JWK plus its own account

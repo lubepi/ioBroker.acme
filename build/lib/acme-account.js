@@ -8,7 +8,7 @@ exports.accountMatchesDirectory = accountMatchesDirectory;
  * A PEM key distinguishes a migrated account from the old JWK, even
  * when both objects still contain the legacy "full" property.
  */
-function readAccount(native, decrypt) {
+function readAccount(native, decrypt, objectId = 'acme.<instance>.account') {
     if (!native) {
         return null;
     }
@@ -22,7 +22,9 @@ function readAccount(native, decrypt) {
         }
         catch {
             // Do not leak key data or overwrite an account if the host secret changed.
-            throw new Error('Cannot decrypt the saved ACME account key. Check your ioBroker system secret.');
+            throw new Error('Cannot decrypt the saved ACME account key. Check your ioBroker system secret. ' +
+                `If it cannot be restored, delete the object ${objectId} and restart the adapter to register a new account. ` +
+                'Existing certificates will not be deleted.');
         }
     }
     if (typeof key !== 'string' || !key) {
