@@ -1,16 +1,26 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.challengeFingerprint = challengeFingerprint;
 exports.orderKey = orderKey;
 exports.deferred = deferred;
 exports.collectionHealth = collectionHealth;
 exports.summarize = summarize;
 exports.needsNotification = needsNotification;
 exports.publishHealth = publishHealth;
+const node_crypto_1 = require("node:crypto");
 const hour = 3_600_000;
 const day = 24 * hour;
-function orderKey(names, staging) {
+/** Never store credentials or an unkeyed digest of them in the public run report. */
+function challengeFingerprint(config, secret) {
+    const settings = Object.entries(config)
+        .filter(([name]) => /^(?:dns01|http01|acmeDns)/.test(name) || name === 'bind' || name === 'port')
+        .sort(([a], [b]) => a.localeCompare(b, 'en'));
+    return (0, node_crypto_1.createHmac)('sha256', secret).update('acme:retry:v1:').update(JSON.stringify(settings)).digest('base64url');
+}
+function orderKey(names, staging, fingerprint) {
     return JSON.stringify([
         staging,
+        fingerprint,
         ...new Set(names
             .map(name => name.trim().toLowerCase())
             .filter(Boolean)
@@ -19,7 +29,14 @@ function orderKey(names, staging) {
 }
 /** A scheduled check must not turn a failed order into a tight retry loop. */
 function deferred(previous, order, now) {
-    return !!previous && previous.order === order && previous.nextRetry > now && previous.nextRetry <= now + day;
+    // Scheduled starts can vary by a few seconds. Do not lose an entire run to that jitter.
+    return (!!previous && previous.order === order && previous.nextRetry > now + 60_000 && previous.nextRetry <= now + day);
+}
+function retryDeadline(startedAt, failures) {
+    const tomorrow = new Date(startedAt);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    // A daily run at the same local time can be only 23 hours away at the DST transition.
+    return Math.min(tomorrow.getTime(), startedAt + Math.min(day, hour * 2 ** (failures - 1)));
 }
 function collectionHealth(outcome) {
     const { order, now, result, expires, nextRenewal } = outcome;
@@ -30,7 +47,7 @@ function collectionHealth(outcome) {
     const nextRetry = result.deferred
         ? previous?.nextRetry || 0
         : failures
-            ? now + Math.min(day, hour * 2 ** (failures - 1))
+            ? retryDeadline(outcome.startedAt ?? now, failures)
             : 0;
     return {
         order,

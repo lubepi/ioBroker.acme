@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const {
+    challengeFingerprint,
     collectionHealth,
     deferred,
     needsNotification,
@@ -11,7 +12,7 @@ const {
 } = require('../build/lib/renewal-health');
 const hour = 3600000;
 const now = Date.UTC(2026, 9, 20);
-const order = orderKey(['a.example', 'b.example'], false);
+const order = orderKey(['a.example', 'b.example'], false, 'settings');
 const success = { result: 'valid' };
 const failure = { result: 'failed', error: 'DNS timeout', retryable: true };
 
@@ -41,10 +42,80 @@ describe('renewal monitoring and retry policy', () => {
 
     it('does not delay a different order or a setup correction', () => {
         const failed = collectionHealth({ order, now, result: failure });
-        assert.equal(order, orderKey(['B.example', 'a.example', 'b.example'], false));
-        assert.ok(!deferred(failed, orderKey(['a.example', 'b.example'], true), now));
-        assert.ok(!deferred(failed, orderKey(['x.example'], false), now));
+        assert.equal(order, orderKey(['B.example', 'a.example', 'b.example'], false, 'settings'));
+        assert.ok(!deferred(failed, orderKey(['a.example', 'b.example'], true, 'settings'), now));
+        assert.ok(!deferred(failed, orderKey(['x.example'], false, 'settings'), now));
         assert.equal(collectionHealth({ order, now, result: { result: 'failed', error: 'setup' } }).nextRetry, 0);
+    });
+
+    it('resets the delay on changed credentials, port, bind address, mode, provider or alias without storing secrets', () => {
+        const config = {
+            http01Active: true,
+            http01Mode: 'auto',
+            port: 80,
+            bind: '::',
+            dns01Active: true,
+            dns01Alias: 'old.example',
+            dns01Module: 'desec',
+            dns01Otoken: 'private-token',
+            acmeDnsCredentials: 'private-password',
+        };
+        const key = cfg => orderKey(['a.example'], false, challengeFingerprint(cfg, 'system-secret'));
+        const original = key(config);
+        const previous = collectionHealth({ order: original, now, result: failure });
+        assert.ok(!/private-token|private-password|system-secret/.test(JSON.stringify(previous)));
+        assert.equal(key(Object.fromEntries(Object.entries(config).reverse())), original);
+        assert.equal(key({ ...config, collections: [] }), original);
+        assert.notEqual(challengeFingerprint(config, 'another-secret'), challengeFingerprint(config, 'system-secret'));
+        for (const [field, value] of Object.entries(config)) {
+            const changed = key({ ...config, [field]: typeof value === 'boolean' ? !value : 'new' });
+            assert.ok(!deferred(previous, changed, now), field);
+            assert.equal(collectionHealth({ order: changed, now, previous, result: failure }).failures, 1);
+        }
+    });
+
+    it('retries at the next midnight with a daily schedule, even if the previous run ended at 00:02', () => {
+        const startedAt = new Date(2027, 0, 4, 0, 0, 5).getTime();
+        const previous = { order, failures: 5 };
+        const status = collectionHealth({ order, startedAt, now: startedAt + 120000, previous, result: failure });
+        assert.equal(status.nextRetry, startedAt + 24 * hour);
+        assert.ok(deferred(status, order, startedAt + 23 * hour));
+        assert.ok(!deferred(status, order, new Date(2027, 0, 5).getTime()));
+    });
+
+    it('does not skip the next six-hour slot when the preceding order took several minutes', () => {
+        const status = collectionHealth({
+            order,
+            startedAt: now,
+            now: now + 5 * 60000,
+            previous: { order, failures: 2 },
+            result: failure,
+        });
+        assert.equal(status.nextRetry, now + 4 * hour);
+        assert.ok(!deferred(status, order, now + 6 * hour));
+    });
+
+    it('caps the delay at the next local midnight across both Berlin clock changes', () => {
+        const old = process.env.TZ;
+        try {
+            process.env.TZ = 'Europe/Berlin';
+            for (const start of [new Date(2027, 2, 28), new Date(2027, 9, 31)]) {
+                const tomorrow = new Date(start);
+                tomorrow.setDate(start.getDate() + 1);
+                const status = collectionHealth({
+                    order,
+                    startedAt: +start,
+                    now: +start + 120000,
+                    previous: { order, failures: 6 },
+                    result: failure,
+                });
+                assert.ok(!deferred(status, order, +tomorrow));
+                assert.ok(status.nextRetry <= +start + 24 * hour);
+            }
+        } finally {
+            if (old === undefined) delete process.env.TZ;
+            else process.env.TZ = old;
+        }
     });
 
     it('notifies once per outage, once on expiry, and again only after recovery', () => {

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import type { CollectionRunResult } from './collections';
 
 const hour = 3_600_000;
@@ -22,9 +23,18 @@ export interface HealthReport {
     collections: Record<string, CollectionHealth>;
 }
 
-export function orderKey(names: string[], staging: boolean): string {
+/** Never store credentials or an unkeyed digest of them in the public run report. */
+export function challengeFingerprint(config: object, secret: string): string {
+    const settings = Object.entries(config)
+        .filter(([name]) => /^(?:dns01|http01|acmeDns)/.test(name) || name === 'bind' || name === 'port')
+        .sort(([a], [b]) => a.localeCompare(b, 'en'));
+    return createHmac('sha256', secret).update('acme:retry:v1:').update(JSON.stringify(settings)).digest('base64url');
+}
+
+export function orderKey(names: string[], staging: boolean, fingerprint: string): string {
     return JSON.stringify([
         staging,
+        fingerprint,
         ...new Set(
             names
                 .map(name => name.trim().toLowerCase())
@@ -35,11 +45,26 @@ export function orderKey(names: string[], staging: boolean): string {
 }
 
 /** A scheduled check must not turn a failed order into a tight retry loop. */
-export function deferred(previous: CollectionHealth | undefined, order: string, now: number): boolean {
-    return !!previous && previous.order === order && previous.nextRetry > now && previous.nextRetry <= now + day;
+export function deferred(
+    previous: CollectionHealth | undefined,
+    order: string,
+    now: number,
+): previous is CollectionHealth {
+    // Scheduled starts can vary by a few seconds. Do not lose an entire run to that jitter.
+    return (
+        !!previous && previous.order === order && previous.nextRetry > now + 60_000 && previous.nextRetry <= now + day
+    );
+}
+
+function retryDeadline(startedAt: number, failures: number): number {
+    const tomorrow = new Date(startedAt);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    // A daily run at the same local time can be only 23 hours away at the DST transition.
+    return Math.min(tomorrow.getTime(), startedAt + Math.min(day, hour * 2 ** (failures - 1)));
 }
 
 interface Outcome {
+    startedAt?: number;
     order: string;
     now: number;
     previous?: CollectionHealth;
@@ -57,7 +82,7 @@ export function collectionHealth(outcome: Outcome): CollectionHealth {
     const nextRetry = result.deferred
         ? previous?.nextRetry || 0
         : failures
-          ? now + Math.min(day, hour * 2 ** (failures - 1))
+          ? retryDeadline(outcome.startedAt ?? now, failures)
           : 0;
     return {
         order,

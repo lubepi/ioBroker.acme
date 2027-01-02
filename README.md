@@ -47,7 +47,7 @@ The following read-only states are available under `acme.<instance>.info` and un
 
 Times are Unix milliseconds, or zero when unknown or not scheduled. ioBroker receives a notification on the first failure for a collection and again if the certificate expires during the failure. A successful check resets the alert.
 
-Failed ACME orders are retried on the first scheduled run after 1, 2, 4, 8, 16 and then 24 hours. The delay survives restarts; it does not keep the adapter running. Changing the requested names or switching between staging and production resets it. For an immediate retry after fixing a problem, set `info.retryNow` to true and start the instance. Setup errors such as a missing CNAME before an order are rechecked every run.
+Failed ACME orders are retried on the first scheduled run after 1, 2, 4, 8, 16 and then 24 hours. The delay survives restarts; it does not keep the adapter running. The delay is measured from the start of the run with one minute of tolerance for scheduler jitter. Changing the requested names, staging mode or challenge settings (including credentials) resets it. Only a keyed fingerprint of the challenge settings is stored in the report. For an immediate retry after fixing a problem, set `info.retryNow` to true and start the instance. Setup errors such as a missing CNAME before an order are rechecked every run.
 
 ### ACME Challenges
 

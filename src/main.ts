@@ -15,6 +15,7 @@ import type { AdapterOptions } from '@iobroker/adapter-core';
 import pkg from '../package.json';
 
 import {
+    challengeFingerprint,
     collectionHealth,
     deferred,
     needsNotification,
@@ -80,6 +81,8 @@ class AcmeAdapter extends utils.Adapter {
     private planner?: RenewalPlanner;
     private previousHealth?: HealthReport;
     private retryNow = false;
+    private startedAt = 0;
+    private fingerprint = '';
     /** Greenlock plugins wrapped for acme-client, keyed by challenge type. */
     private readonly shims: Record<string, ChallengeShim> = {};
     private readonly stoppedAdapters = new Set<string>();
@@ -148,6 +151,7 @@ class AcmeAdapter extends utils.Adapter {
      * Is called when databases are connected and adapter received configuration.
      */
     async onReady(): Promise<void> {
+        this.startedAt = Date.now();
         // Redact sensitive fields before logging
         const safeConfig = { ...this.config };
         const sensitiveKeys = ['dns01OapiKey', 'dns01OapiPassword', 'dns01Okey', 'dns01Osecret', 'dns01Otoken'];
@@ -159,6 +163,20 @@ class AcmeAdapter extends utils.Adapter {
         this.log.debug(`config: ${JSON.stringify(safeConfig)}`);
 
         this.certManager = new CertificateManager({ adapter: this });
+
+        // Compute once per run. Without a secret, skip backoff rather than
+        // exposing credentials or deferring an order after a configuration change.
+        try {
+            const secret = (await this.getForeignObjectAsync('system.config'))?.native.secret;
+            if (typeof secret === 'string' && secret) {
+                this.fingerprint = challengeFingerprint(this.config, secret);
+            }
+        } catch {
+            // The account and renewal checks can still run without a fingerprint.
+        }
+        if (!this.fingerprint) {
+            this.log.warn('Cannot read the ioBroker system secret; retry backoff is disabled for this run.');
+        }
 
         // Keep ARI Retry-After deadlines across scheduled runs and transient setup errors.
         try {
@@ -241,10 +259,18 @@ class AcmeAdapter extends utils.Adapter {
                 for (const collection of this.config.collections) {
                     try {
                         const previous = this.previousHealth?.collections?.[collection.id];
-                        if (!this.retryNow && deferred(previous, this.orderKey(collection), Date.now())) {
+                        if (
+                            this.fingerprint &&
+                            !this.retryNow &&
+                            deferred(previous, this.orderKey(collection), Date.now())
+                        ) {
+                            this.log.info(
+                                `Collection ${collection.id}: order deferred until ${new Date(previous.nextRetry).toISOString()} after a previous failure. ` +
+                                    `Set ${this.namespace}.info.retryNow to true and restart the instance to retry immediately.`,
+                            );
                             report.collections[collection.id] = {
                                 result: 'failed',
-                                error: previous?.lastError,
+                                error: previous.lastError,
                                 deferred: true,
                             };
                         } else {
@@ -322,6 +348,7 @@ class AcmeAdapter extends utils.Adapter {
         return orderKey(
             [...(collection.commonName || '').split(','), ...(collection.altNames || '').split(',')],
             this.config.useStaging,
+            this.fingerprint,
         );
     }
 
@@ -333,6 +360,7 @@ class AcmeAdapter extends utils.Adapter {
             const result = report.collections[id] || { result: 'failed', error: report.error || 'Not checked' };
             collections[id] = collectionHealth({
                 now: report.ts,
+                startedAt: this.startedAt,
                 order: this.orderKey(collection),
                 result,
                 expires: stored?.[id]?.tsExpires,
