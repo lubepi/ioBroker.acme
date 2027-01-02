@@ -116,9 +116,11 @@ describe('acme-dns', () => {
 
     it('checks both CNAMEs and refuses a prefixed or wrong target', async () => {
         const { provider } = fixture({
-            lookup: async host => [
-                host.includes('www.') ? '_acme-challenge.' + registration.fulldomain : registration.fulldomain,
-            ],
+            lookup: async host => {
+                if (host === '_acme-challenge.example.org') return [registration.fulldomain];
+                if (host === '_acme-challenge.www.example.org') return ['_acme-challenge.' + registration.fulldomain];
+                return [];
+            },
         });
         await assert.rejects(
             provider.prepare('web', ['example.org', 'www.example.org']),
